@@ -25,27 +25,59 @@ import type {
 
 import commonJson from "./data/common.json";
 import neutralFiltersJson from "./data/neutral_print_filters.json";
-import portra400 from "./data/profiles/kodak_portra_400.json";
 import portra160 from "./data/profiles/kodak_portra_160.json";
+import portra400 from "./data/profiles/kodak_portra_400.json";
+import portra800 from "./data/profiles/kodak_portra_800.json";
+import ektar100 from "./data/profiles/kodak_ektar_100.json";
 import gold200 from "./data/profiles/kodak_gold_200.json";
+import ultramax400 from "./data/profiles/kodak_ultramax_400.json";
+import vision3_50d from "./data/profiles/kodak_vision3_50d.json";
+import vision3_200t from "./data/profiles/kodak_vision3_200t.json";
 import vision3_250d from "./data/profiles/kodak_vision3_250d.json";
+import vision3_500t from "./data/profiles/kodak_vision3_500t.json";
 import ektachrome100 from "./data/profiles/kodak_ektachrome_100.json";
+import kodachrome64 from "./data/profiles/kodak_kodachrome_64.json";
+import fujiC200 from "./data/profiles/fujifilm_c200.json";
+import fujiPro400h from "./data/profiles/fujifilm_pro_400h.json";
+import fujiXtra400 from "./data/profiles/fujifilm_xtra_400.json";
+import fujiProvia100f from "./data/profiles/fujifilm_provia_100f.json";
+import fujiVelvia100 from "./data/profiles/fujifilm_velvia_100.json";
 import portraEndura from "./data/profiles/kodak_portra_endura.json";
 import supraEndura from "./data/profiles/kodak_supra_endura.json";
+import ultraEndura from "./data/profiles/kodak_ultra_endura.json";
+import ektacolorEdge from "./data/profiles/kodak_ektacolor_edge.json";
+import crystalArchive from "./data/profiles/fujifilm_crystal_archive_typeii.json";
 import kodak2383 from "./data/profiles/kodak_2383.json";
+import kodak2393 from "./data/profiles/kodak_2393.json";
 
 export const FILM_PROFILES: Record<string, Profile> = {
-	kodak_portra_400: portra400 as unknown as Profile,
 	kodak_portra_160: portra160 as unknown as Profile,
+	kodak_portra_400: portra400 as unknown as Profile,
+	kodak_portra_800: portra800 as unknown as Profile,
+	kodak_ektar_100: ektar100 as unknown as Profile,
 	kodak_gold_200: gold200 as unknown as Profile,
+	kodak_ultramax_400: ultramax400 as unknown as Profile,
+	kodak_vision3_50d: vision3_50d as unknown as Profile,
+	kodak_vision3_200t: vision3_200t as unknown as Profile,
 	kodak_vision3_250d: vision3_250d as unknown as Profile,
+	kodak_vision3_500t: vision3_500t as unknown as Profile,
 	kodak_ektachrome_100: ektachrome100 as unknown as Profile,
+	kodak_kodachrome_64: kodachrome64 as unknown as Profile,
+	fujifilm_c200: fujiC200 as unknown as Profile,
+	fujifilm_pro_400h: fujiPro400h as unknown as Profile,
+	fujifilm_xtra_400: fujiXtra400 as unknown as Profile,
+	fujifilm_provia_100f: fujiProvia100f as unknown as Profile,
+	fujifilm_velvia_100: fujiVelvia100 as unknown as Profile,
 };
 
 export const PAPER_PROFILES: Record<string, Profile> = {
 	kodak_portra_endura: portraEndura as unknown as Profile,
 	kodak_supra_endura: supraEndura as unknown as Profile,
+	kodak_ultra_endura: ultraEndura as unknown as Profile,
+	kodak_ektacolor_edge: ektacolorEdge as unknown as Profile,
+	fujifilm_crystal_archive_typeii: crystalArchive as unknown as Profile,
 	kodak_2383: kodak2383 as unknown as Profile,
+	kodak_2393: kodak2393 as unknown as Profile,
 };
 
 const common = commonJson as unknown as CommonData;
@@ -147,6 +179,22 @@ function applyFilmSpecifics(params: PipelineParams, film: Profile): PipelinePara
 					] as PipelineParams["dirCouplers"]["matrixInter"],
 				}),
 	};
+	// ストック固有の DIR 調整（リファレンス実装と同じ実測合わせ込み値）
+	if (film.info.stock === "fujifilm_velvia_100") {
+		dirCouplers.matrixSelf = [0.108, 0.072, 0.054];
+		dirCouplers.matrixInter = [
+			[0.108, 0.054],
+			[0.072, 0.054],
+			[0.054, 0.054],
+		];
+	} else if (film.info.stock === "fujifilm_provia_100f") {
+		dirCouplers.matrixSelf = [0.156, 0.104, 0.078];
+		dirCouplers.matrixInter = [
+			[0.156, 0.078],
+			[0.104, 0.078],
+			[0.078, 0.078],
+		];
+	}
 	const info = film.info as unknown as { use?: string; antihalation?: string };
 	const preset = HALATION_PRESETS[`${info.use}/${info.antihalation}`];
 	const halation = preset

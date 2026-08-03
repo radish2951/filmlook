@@ -36,8 +36,8 @@ sRGB 入力 → リニア化 → 自動露出
 ## 実行
 
 ```sh
-npm install
-npm run dev
+pnpm install
+pnpm dev
 ```
 
 検証:

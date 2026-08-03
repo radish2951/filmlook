@@ -2,18 +2,35 @@ import type React from "react";
 import { useEffect, useRef, useState } from "react";
 import { defaultParams, type PipelineParams } from "./film/types";
 
+// [id, 表示名, リバーサルか]
 const FILMS = [
-	["kodak_portra_400", "Kodak Portra 400"],
-	["kodak_portra_160", "Kodak Portra 160"],
-	["kodak_gold_200", "Kodak Gold 200"],
-	["kodak_vision3_250d", "Kodak Vision3 250D"],
-	["kodak_ektachrome_100", "Kodak Ektachrome 100 (リバーサル)"],
+	["kodak_portra_160", "Kodak Portra 160", false],
+	["kodak_portra_400", "Kodak Portra 400", false],
+	["kodak_portra_800", "Kodak Portra 800", false],
+	["kodak_ektar_100", "Kodak Ektar 100", false],
+	["kodak_gold_200", "Kodak Gold 200", false],
+	["kodak_ultramax_400", "Kodak UltraMax 400", false],
+	["kodak_vision3_50d", "Kodak Vision3 50D", false],
+	["kodak_vision3_200t", "Kodak Vision3 200T", false],
+	["kodak_vision3_250d", "Kodak Vision3 250D", false],
+	["kodak_vision3_500t", "Kodak Vision3 500T", false],
+	["fujifilm_c200", "Fujifilm C200", false],
+	["fujifilm_pro_400h", "Fujifilm Pro 400H", false],
+	["fujifilm_xtra_400", "Fujifilm Superia X-Tra 400", false],
+	["kodak_ektachrome_100", "Kodak Ektachrome 100 (リバーサル)", true],
+	["kodak_kodachrome_64", "Kodak Kodachrome 64 (リバーサル)", true],
+	["fujifilm_provia_100f", "Fujifilm Provia 100F (リバーサル)", true],
+	["fujifilm_velvia_100", "Fujifilm Velvia 100 (リバーサル)", true],
 ] as const;
 
 const PAPERS = [
 	["kodak_portra_endura", "Kodak Portra Endura"],
 	["kodak_supra_endura", "Kodak Supra Endura"],
+	["kodak_ultra_endura", "Kodak Ultra Endura"],
+	["kodak_ektacolor_edge", "Kodak Ektacolor Edge"],
+	["fujifilm_crystal_archive_typeii", "Fujifilm Crystal Archive Type II"],
 	["kodak_2383", "Kodak 2383 (映画ポジ)"],
+	["kodak_2393", "Kodak 2393 (映画ポジ)"],
 ] as const;
 
 const FORMATS = [
@@ -150,7 +167,8 @@ const App: React.FC = () => {
 	const set = <K extends keyof PipelineParams>(key: K, value: PipelineParams[K]) =>
 		setParams((p) => ({ ...p, [key]: value }));
 
-	const isPositive = params.filmStock === "kodak_ektachrome_100";
+	const isPositive =
+		FILMS.find(([id]) => id === params.filmStock)?.[2] ?? false;
 
 	const slider = (
 		label: string,
@@ -189,7 +207,9 @@ const App: React.FC = () => {
 							style={{ width: "100%" }}
 						>
 							{FILMS.map(([v, l]) => (
-								<option key={v} value={v}>{l}</option>
+								<option key={v} value={v}>
+									{l}
+								</option>
 							))}
 						</select>
 					</label>
