@@ -62,6 +62,12 @@ export class GpuBackend {
 		return ctx ? new GpuBackend(ctx) : null;
 	}
 
+	// 1 画素あたり 3ch × f32。最大のバッファがデバイス上限に収まる画素数
+	get maxPixels(): number {
+		const { maxStorageBufferBindingSize, maxBufferSize } = this.ctx.device.limits;
+		return Math.floor(Math.min(maxStorageBufferBindingSize, maxBufferSize) / 12);
+	}
+
 	// ---- バッファ管理 ------------------------------------------------------
 
 	private ensure(w: number, h: number): void {
@@ -201,6 +207,9 @@ export class GpuBackend {
 	): Promise<Uint8ClampedArray> {
 		const film = FILM_PROFILES[rawParams.filmStock];
 		if (!film) throw new Error(`unknown film stock: ${rawParams.filmStock}`);
+		if (w * h > this.maxPixels) {
+			throw new Error(`image too large for this GPU: ${w}x${h} > ${this.maxPixels}px`);
+		}
 		const params = applyFilmSpecifics(rawParams, film);
 		const positive = film.info.type === "positive";
 		this.ensure(w, h);

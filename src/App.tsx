@@ -1,5 +1,5 @@
 import type React from "react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { defaultParams, type PipelineParams } from "./film/types";
 
 // [id, 表示名, リバーサルか]
@@ -40,6 +40,23 @@ const FORMATS = [
 	[8, "8mm"],
 ] as const;
 
+// 処理解像度はフォーマットから決まる。乳剤内散乱の PSF は µm 単位なので、
+// フィルムが通す空間周波数の上限（実測で MTF20% ≈ 105 cycles/mm）を
+// Nyquist が上回れば、それ以上の画素は散乱で潰れて意味がない。
+// 210 px/mm ≈ 5300dpi。8mm なら 1680px、35mm なら 7350px 相当。
+const PX_PER_MM = 210;
+// 対話速度の上限。GPU 実測で 2800px≈1.0s、CPU は 1400px≈10s
+const MAX_LONG_EDGE = { gpu: 2800, cpu: 1400 };
+
+function targetLongEdge(formatMm: number, gpu: boolean): number {
+	return Math.min(formatMm * PX_PER_MM, gpu ? MAX_LONG_EDGE.gpu : MAX_LONG_EDGE.cpu);
+}
+
+interface Caps {
+	gpu: boolean;
+	maxPixels: number; // GPU のバッファ上限から決まる画素数
+}
+
 interface WorkerResult {
 	id: number;
 	ok: boolean;
@@ -57,6 +74,7 @@ const App: React.FC = () => {
 	const requestId = useRef(0);
 	const pendingParams = useRef<PipelineParams | null>(null);
 	const busy = useRef(false);
+	const sourceRef = useRef<ImageBitmap | null>(null);
 
 	const [params, setParams] = useState<PipelineParams>(defaultParams);
 	const [origData, setOrigData] = useState<ImageData | null>(null);
@@ -64,13 +82,27 @@ const App: React.FC = () => {
 	const [status, setStatus] = useState("画像を選択してください");
 	const [downloadUrl, setDownloadUrl] = useState("");
 
+	const onResult = useRef<((r: WorkerResult) => void) | null>(null);
+	const [caps] = useState(() => {
+		let resolve!: (c: Caps) => void;
+		return { promise: new Promise<Caps>((r) => (resolve = r)), resolve };
+	});
+
 	useEffect(() => {
 		const worker = new Worker(new URL("./film/worker.ts", import.meta.url), {
 			type: "module",
 		});
 		workerRef.current = worker;
+		worker.onmessage = (e: MessageEvent<WorkerResult | (Caps & { type: "ready" })>) => {
+			if ("type" in e.data && e.data.type === "ready") {
+				caps.resolve(e.data);
+				setStatus(`${e.data.gpu ? "GPU" : "CPU"} で現像します。画像を選択してください`);
+				return;
+			}
+			onResult.current?.(e.data as WorkerResult);
+		};
 		return () => worker.terminate();
-	}, []);
+	}, [caps]);
 
 	// 処理実行（多重実行を避け、最後のパラメータだけ処理）
 	const run = (img: ImageData, p: PipelineParams) => {
@@ -84,9 +116,8 @@ const App: React.FC = () => {
 		setStatus("現像中…");
 		const id = ++requestId.current;
 		const rgba = new Uint8ClampedArray(img.data);
-		worker.onmessage = (e: MessageEvent<WorkerResult>) => {
+		onResult.current = (r) => {
 			busy.current = false;
-			const r = e.data;
 			if (!r.ok) {
 				setStatus(`エラー: ${r.error}`);
 				return;
@@ -105,7 +136,7 @@ const App: React.FC = () => {
 					);
 				}
 				setStatus(
-					`完了 (${(r.backend ?? "cpu").toUpperCase()} ${(r.elapsedMs ?? 0).toFixed(0)}ms)`,
+					`完了 (${(r.backend ?? "cpu").toUpperCase()} ${(r.elapsedMs ?? 0).toFixed(0)}ms, ${r.w}×${r.h})`,
 				);
 			}
 			if (pendingParams.current) {
@@ -146,26 +177,44 @@ const App: React.FC = () => {
 		};
 	}, [origData, procData]);
 
+	// 元画像をフォーマットに見合う解像度へ縮小して処理対象にする
+	const prepare = useCallback(
+		async (img: ImageBitmap, formatMm: number) => {
+			const { gpu, maxPixels } = await caps.promise;
+			const scale = Math.min(
+				1,
+				targetLongEdge(formatMm, gpu) / Math.max(img.width, img.height),
+				gpu ? Math.sqrt(maxPixels / (img.width * img.height)) : 1,
+			);
+			const w = Math.round(img.width * scale);
+			const h = Math.round(img.height * scale);
+			const canvas = canvasRef.current;
+			if (!canvas) return;
+			canvas.width = w;
+			canvas.height = h;
+			const off = new OffscreenCanvas(w, h);
+			const offCtx = off.getContext("2d");
+			if (!offCtx) return;
+			offCtx.drawImage(img, 0, 0, w, h);
+			const data = offCtx.getImageData(0, 0, w, h);
+			setOrigData(data);
+			canvas.getContext("2d")?.putImageData(data, 0, 0);
+		},
+		[caps],
+	);
+
 	const onFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
 		const file = e.target.files?.[0];
 		if (!file) return;
 		const img = await createImageBitmap(file);
-		const maxSize = 1400;
-		const scale = Math.min(1, maxSize / Math.max(img.width, img.height));
-		const w = Math.round(img.width * scale);
-		const h = Math.round(img.height * scale);
-		const canvas = canvasRef.current;
-		if (!canvas) return;
-		canvas.width = w;
-		canvas.height = h;
-		const off = new OffscreenCanvas(w, h);
-		const offCtx = off.getContext("2d");
-		if (!offCtx) return;
-		offCtx.drawImage(img, 0, 0, w, h);
-		const data = offCtx.getImageData(0, 0, w, h);
-		setOrigData(data);
-		canvas.getContext("2d")?.putImageData(data, 0, 0);
+		sourceRef.current = img;
+		await prepare(img, params.filmFormatMm);
 	};
+
+	// フォーマットを変えたら必要解像度も変わるので取り直す
+	useEffect(() => {
+		if (sourceRef.current) prepare(sourceRef.current, params.filmFormatMm);
+	}, [params.filmFormatMm, prepare]);
 
 	const set = <K extends keyof PipelineParams>(key: K, value: PipelineParams[K]) =>
 		setParams((p) => ({ ...p, [key]: value }));

@@ -12,6 +12,7 @@ pnpm build                                 # tsc + vite build
 pnpm exec tsx scripts/validate.ts ramp     # グレーランプ検証（γカスケード・単調性）
 pnpm exec tsx scripts/validate.ts image in.ppm out.ppm [stock]  # PPM 一括処理
 pnpm exec tsx scripts/gpu-check.ts         # GPU/CPU 一致・速度（要 pnpm dev）
+pnpm exec tsx scripts/gpu-check.ts bench   # 解像度ごとの所要時間
 ```
 
 ## 構成
@@ -40,12 +41,16 @@ pnpm exec tsx scripts/gpu-check.ts         # GPU/CPU 一致・速度（要 pnpm 
   印画紙の赤感度帯（695nm）が過剰露光されシアン被りする
 - リバーサルは DIR 行列が弱くないと「カプラー適用前曲線」の逆算が非単調になり破綻する
   （タイプ別行列は `applyFilmSpecifics` にある）
-- 空間効果のカーネルはすべて µm 単位。px 換算は `filmFormatMm × 1000 / max(w, h)`
+- 空間効果のカーネルはすべて µm 単位。px 換算は `filmFormatMm × 1000 / max(w, h)`。
+  小フォーマットほど px 換算の半径が大きくなるので、処理コストは画素数に比例しない
+  （8mm は 35mm の 4 倍以上重い）
 - グレインは密度ドメイン・CMY 層別。RGB にノイズを足してはいけない
 - GPU は CPU と同じ式・同じ順序を保つ（f32 化による差は 1/255 以内に収まる）。
   乱数系列だけは別なので、粒状は平均と標準偏差で比較する
 - uniform とぼかしカーネルはリングバッファ。`writeBuffer` は submit 前にまとめて実行されるため、
   1 フレーム内で同じ領域を上書きしてはいけない
+- バッファ上限（`maxStorageBufferBindingSize`）を超えると WebGPU は例外を投げずに壊れた結果を返す。
+  `GpuBackend.maxPixels` で先に弾き、CPU にフォールバックさせる
 
 ## データのライセンス
 
