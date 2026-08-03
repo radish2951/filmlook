@@ -19,9 +19,19 @@ OUT = Path(__file__).resolve().parent.parent / "src" / "film" / "data"
 OUT.mkdir(parents=True, exist_ok=True)
 (OUT / "profiles").mkdir(exist_ok=True)
 
-FILMS = ["kodak_portra_400", "kodak_vision3_250d", "kodak_ektachrome_100",
-         "kodak_gold_200", "kodak_portra_160"]
-PAPERS = ["kodak_portra_endura", "kodak_2383", "kodak_supra_endura"]
+FILMS = [
+    "kodak_portra_160", "kodak_portra_400", "kodak_portra_800",
+    "kodak_ektar_100", "kodak_gold_200", "kodak_ultramax_400",
+    "kodak_vision3_50d", "kodak_vision3_200t", "kodak_vision3_250d", "kodak_vision3_500t",
+    "kodak_ektachrome_100", "kodak_kodachrome_64",
+    "fujifilm_c200", "fujifilm_pro_400h", "fujifilm_xtra_400",
+    "fujifilm_provia_100f", "fujifilm_velvia_100",
+]
+PAPERS = [
+    "kodak_portra_endura", "kodak_supra_endura", "kodak_ultra_endura",
+    "kodak_ektacolor_edge", "fujifilm_crystal_archive_typeii",
+    "kodak_2383", "kodak_2393",
+]
 
 for name in FILMS + PAPERS:
     shutil.copy(AGX / "src/spektrafilm/data/profiles" / f"{name}.json",
@@ -36,7 +46,7 @@ common = {
     "cmfs": np.asarray(STANDARD_OBSERVER_CMFS[:]).tolist(),
     "illuminants": {
         name: np.asarray(standard_illuminant(name)).tolist()
-        for name in ["D50", "D55", "D65", "TH-KG3", "K75P"]
+        for name in ["D50", "D55", "D65", "TH-KG3", "K75P", "T"]
     },
     "dichroic_filters_cmy": custom_dichroic_filters.filters.tolist(),
 }
