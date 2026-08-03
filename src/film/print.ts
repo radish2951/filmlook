@@ -60,9 +60,8 @@ export function dyeDensities(profile: Profile): { chDen: Float64Array; base: Flo
 // 単一 CMY 濃度 → 印画紙 raw（分光積分）
 function cmyToPaperRaw(
 	cmy: [number, number, number],
-	filmDye: { chDen: Float64Array; base: Float64Array },
-	printIlluminant: Float64Array,
-	paperSens: Float64Array,
+	chDen: Float64Array,
+	illumSens: Float64Array,
 	nWl: number,
 ): [number, number, number] {
 	let r = 0;
@@ -70,14 +69,11 @@ function cmyToPaperRaw(
 	let b = 0;
 	for (let l = 0; l < nWl; l++) {
 		const d =
-			cmy[0] * filmDye.chDen[l * 3] +
-			cmy[1] * filmDye.chDen[l * 3 + 1] +
-			cmy[2] * filmDye.chDen[l * 3 + 2] +
-			filmDye.base[l];
-		const light = printIlluminant[l] * Math.exp(-d * Math.LN10);
-		r += light * paperSens[l * 3];
-		g += light * paperSens[l * 3 + 1];
-		b += light * paperSens[l * 3 + 2];
+			cmy[0] * chDen[l * 3] + cmy[1] * chDen[l * 3 + 1] + cmy[2] * chDen[l * 3 + 2];
+		const t = Math.exp(-d * Math.LN10);
+		r += t * illumSens[l * 3];
+		g += t * illumSens[l * 3 + 1];
+		b += t * illumSens[l * 3 + 2];
 	}
 	return [r, g, b];
 }
@@ -92,28 +88,38 @@ export interface PrintSetup {
 	printExposure: number;
 }
 
-// ネガ CMY 濃度画像 → 印画紙 log raw → 印画紙 CMY 濃度
-export function printImage(setup: PrintSetup, filmDensity: PlanarImage): PlanarImage {
-	const { w, h } = filmDensity;
+export interface PrintConstants {
+	chDen: Float64Array; // [nWl*3] フィルム色素の分光濃度
+	illumSens: Float64Array; // [nWl*3] 引き伸ばし光源 × ベース透過 × 印画紙感度
+	factor: number; // ミッドグレー正規化込みの露光係数
+}
+
+// 画素に依存しない前計算。ベース濃度は光源側に畳み込む（透過 0 の波長は寄与も 0）
+export function printConstants(setup: PrintSetup): PrintConstants {
 	const nWl = setup.common.wavelengths.length;
 	const filmDye = dyeDensities(setup.film);
 	const paperSens = sensitivityLinear(setup.paper);
-
+	const illumSens = new Float64Array(nWl * 3);
+	for (let l = 0; l < nWl; l++) {
+		const e = setup.printIlluminant[l] * Math.exp(-filmDye.base[l] * Math.LN10);
+		for (let c = 0; c < 3; c++) illumSens[l * 3 + c] = e * paperSens[l * 3 + c];
+	}
 	// ミッドグレー正規化（幾何平均で露光係数を決める＝プリンターの自動露光）
-	const rawMid = cmyToPaperRaw(
-		setup.midgrayCmy,
-		filmDye,
-		setup.printIlluminant,
-		paperSens,
-		nWl,
-	);
+	const rawMid = cmyToPaperRaw(setup.midgrayCmy, filmDye.chDen, illumSens, nWl);
 	const geomean = Math.exp(
 		(Math.log(Math.max(rawMid[0], 1e-10)) +
 			Math.log(Math.max(rawMid[1], 1e-10)) +
 			Math.log(Math.max(rawMid[2], 1e-10))) /
 			3,
 	);
-	const factor = setup.printExposure / geomean;
+	return { chDen: filmDye.chDen, illumSens, factor: setup.printExposure / geomean };
+}
+
+// ネガ CMY 濃度画像 → 印画紙 log raw → 印画紙 CMY 濃度
+export function printImage(setup: PrintSetup, filmDensity: PlanarImage): PlanarImage {
+	const { w, h } = filmDensity;
+	const nWl = setup.common.wavelengths.length;
+	const { chDen, illumSens, factor } = printConstants(setup);
 
 	const logRaw: PlanarImage = {
 		w,
@@ -125,7 +131,7 @@ export function printImage(setup: PrintSetup, filmDensity: PlanarImage): PlanarI
 		cmy[0] = filmDensity.ch[0][i];
 		cmy[1] = filmDensity.ch[1][i];
 		cmy[2] = filmDensity.ch[2][i];
-		const raw = cmyToPaperRaw(cmy, filmDye, setup.printIlluminant, paperSens, nWl);
+		const raw = cmyToPaperRaw(cmy, chDen, illumSens, nWl);
 		logRaw.ch[0][i] = Math.log10(Math.max(raw[0] * factor, 0) + 1e-10);
 		logRaw.ch[1][i] = Math.log10(Math.max(raw[1] * factor, 0) + 1e-10);
 		logRaw.ch[2][i] = Math.log10(Math.max(raw[2] * factor, 0) + 1e-10);

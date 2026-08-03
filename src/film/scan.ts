@@ -24,14 +24,15 @@ export interface ScanParams {
 	unsharpAmount: number;
 }
 
-export function scanImage(
-	density: PlanarImage,
-	profile: Profile, // 観察対象（印画紙 or リバーサルフィルム）
-	common: CommonData,
-	params: ScanParams,
-	seed = 777,
-): { w: number; h: number; rgba: Uint8ClampedArray } {
-	const { w, h } = density;
+export interface ScanConstants {
+	chDen: Float64Array; // [nWl*3] 色素の分光濃度
+	eCmf: Float64Array; // [nWl*3] 観察光源 × ベース透過 × CMF（正規化済）
+	illumXyz: [number, number, number]; // 観察光源の XYZ（グレア基準）
+	toSrgb: Mat3; // XYZ → sRGB（観察白色点 → D65 順応込み）
+}
+
+// 画素に依存しない前計算
+export function scanConstants(profile: Profile, common: CommonData): ScanConstants {
 	const nWl = common.wavelengths.length;
 	const illumName = profile.info.viewing_illuminant;
 	const illum = common.illuminants[illumName] ?? common.illuminants.D50;
@@ -64,6 +65,36 @@ export function scanImage(
 		eCmf[l * 3 + 2] = e * cmfs[l][2];
 	}
 
+	// 観察光源の XYZ（グレア成分と順応の基準）
+	const illumXyzRaw: [number, number, number] = [0, 0, 0];
+	for (let l = 0; l < nWl; l++) {
+		illumXyzRaw[0] += illum[l] * cmfs[l][0];
+		illumXyzRaw[1] += illum[l] * cmfs[l][1];
+		illumXyzRaw[2] += illum[l] * cmfs[l][2];
+	}
+	const whiteXy = illuminantToXy(illum, cmfs);
+	return {
+		chDen,
+		eCmf,
+		illumXyz: [illumXyzRaw[0] / norm, illumXyzRaw[1] / norm, illumXyzRaw[2] / norm],
+		toSrgb: mat3Mul(
+			M_XYZ_TO_SRGB,
+			adaptationMatrix(xyToXYZ(whiteXy[0], whiteXy[1]), D65_WHITE_XYZ, "cat02"),
+		),
+	};
+}
+
+export function scanImage(
+	density: PlanarImage,
+	profile: Profile, // 観察対象（印画紙 or リバーサルフィルム）
+	common: CommonData,
+	params: ScanParams,
+	seed = 777,
+): { w: number; h: number; rgba: Uint8ClampedArray } {
+	const { w, h } = density;
+	const nWl = common.wavelengths.length;
+	const { chDen, eCmf, illumXyz, toSrgb } = scanConstants(profile, common);
+
 	const X = new Float32Array(w * h);
 	const Y = new Float32Array(w * h);
 	const Z = new Float32Array(w * h);
@@ -86,19 +117,6 @@ export function scanImage(
 		Z[i] = z;
 	}
 
-	// 観察光源の XYZ（グレア成分と順応の基準）
-	const illumXyzRaw: [number, number, number] = [0, 0, 0];
-	for (let l = 0; l < nWl; l++) {
-		illumXyzRaw[0] += illum[l] * cmfs[l][0];
-		illumXyzRaw[1] += illum[l] * cmfs[l][1];
-		illumXyzRaw[2] += illum[l] * cmfs[l][2];
-	}
-	const illumXyz: [number, number, number] = [
-		illumXyzRaw[0] / norm,
-		illumXyzRaw[1] / norm,
-		illumXyzRaw[2] / norm,
-	];
-
 	// 表面反射グレア（対数正規のランダム場、平均 percent%）
 	if (params.glarePercent > 0) {
 		const rng = new Rng(seed);
@@ -118,18 +136,11 @@ export function scanImage(
 		}
 	}
 
-	// XYZ → sRGB（観察白色点 → D65 へ CAT02 順応）
-	const whiteXy = illuminantToXy(illum, cmfs);
-	const M: Mat3 = mat3Mul(
-		M_XYZ_TO_SRGB,
-		adaptationMatrix(xyToXYZ(whiteXy[0], whiteXy[1]), D65_WHITE_XYZ, "cat02"),
-	);
-
 	const R = new Float32Array(w * h);
 	const G = new Float32Array(w * h);
 	const B = new Float32Array(w * h);
 	for (let i = 0; i < w * h; i++) {
-		const rgb = mat3ApplyVec(M, [X[i], Y[i], Z[i]]);
+		const rgb = mat3ApplyVec(toSrgb, [X[i], Y[i], Z[i]]);
 		R[i] = rgb[0];
 		G[i] = rgb[1];
 		B[i] = rgb[2];

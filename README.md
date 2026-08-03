@@ -24,10 +24,16 @@ sRGB 入力 → リニア化 → 自動露出
 ## 実装
 
 - `src/film/` — 処理コア（依存なしの TypeScript、Web Worker で実行）
+- `src/film/gpu/` — WebGPU バックエンド。全段を WGSL に移植したもの
 - `src/film/data/` — フィルム・印画紙プロファイル、光源、CMF、分光 LUT
 - `scripts/bake-data.py` — spektrafilm リポジトリからデータを焼き出す
 - `scripts/validate.ts` — グレーランプ検証・PPM 一括処理
+- `scripts/gpu-check.ts` — GPU バックエンドと CPU 実装の一致・速度比較
 - `scripts/reference_*.py` — spektrafilm（Python）とのリファレンス比較
+
+パイプラインは全段がピクセル並列なので、WebGPU が使える環境では GPU で実行する
+（1400×933 で 11.2s → 0.16s）。使えなければ同じ結果を返す CPU 実装に自動で切り替わる。
+粒状は乱数系列が異なるため実現値は一致しないが、統計量（平均・標準偏差）は一致する。
 
 アーキテクチャは [spektrafilm](https://github.com/andreavolpato/spektrafilm)
 （旧 agx-emulsion）に準拠した独自実装。グレーランプ・カラーチャート・実写で
@@ -45,6 +51,7 @@ pnpm dev
 ```sh
 npx tsx scripts/validate.ts ramp                     # γカスケード検証
 npx tsx scripts/validate.ts image in.ppm out.ppm     # PPM 処理
+npx tsx scripts/gpu-check.ts                         # GPU/CPU 一致（要 pnpm dev）
 ```
 
 ## データのライセンスと帰属
