@@ -17,8 +17,12 @@ struct U {
 };
 @group(0) @binding(0) var<uniform> u: U;
 
-const LN10 = 2.302585092994046;
-const INV_LN10 = 0.4342944819032518;
+const LOG2_10 = 3.321928094887362;
+const INV_LOG2_10 = 0.30102999566398120;
+
+// 10^-d と log10。exp2/log2 は多くの GPU で native 命令になる
+fn pow10neg(d: f32) -> f32 { return exp2(-d * LOG2_10); }
+fn log10(v: f32) -> f32 { return log2(v) * INV_LOG2_10; }
 
 fn gidx(g: vec3<u32>) -> u32 { return g.x + g.y * u.dims.w; }
 fn npix() -> u32 { return u.dims.z; }
@@ -390,6 +394,83 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
 }
 `;
 
+// --- 縮小ぼかし -------------------------------------------------------------
+// σ が大きいぼかしは 1/k に縮小して σ/k で掛け、戻す。誤差は箱縮小と双一次拡大の
+// 分だけ広がるので、σ' = √(σ² − k²/4)/k で先に差し引いておく（ホスト側で計算）。
+
+const DOWNSAMPLE = /* wgsl */ `
+@group(0) @binding(1) var<storage, read> src: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+	let i = gidx(g);
+	let nr = npix();
+	if (i >= 3u * nr) { return; }
+	let c = i / nr;
+	let j = i - c * nr;
+	let wr = u.dims.x;
+	let y = j / wr;
+	let x = j - y * wr;
+	let k = u.misc.x;
+	let wf = u.misc.y;
+	let hf = u.misc.z;
+	let base = c * wf * hf;
+	var s = 0.0;
+	var cnt = 0.0;
+	for (var dy = 0u; dy < k; dy++) {
+		let yy = y * k + dy;
+		if (yy >= hf) { break; }
+		for (var dx = 0u; dx < k; dx++) {
+			let xx = x * k + dx;
+			if (xx >= wf) { break; }
+			s += src[base + yy * wf + xx];
+			cnt += 1.0;
+		}
+	}
+	dst[i] = s / max(cnt, 1.0);
+}
+`;
+
+const UPSAMPLE = /* wgsl */ `
+@group(0) @binding(1) var<storage, read> src: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+	let i = gidx(g);
+	let nf = npix();
+	if (i >= 3u * nf) { return; }
+	let c = i / nf;
+	let j = i - c * nf;
+	let wf = i32(u.dims.x);
+	let y = i32(j) / wf;
+	let x = i32(j) - y * wf;
+	let k = f32(u.misc.x);
+	let wr = i32(u.misc.y);
+	let hr = i32(u.misc.z);
+	// 縮小画素の中心は (x + 0.5)/k − 0.5
+	let fx = (f32(x) + 0.5) / k - 0.5;
+	let fy = (f32(y) + 0.5) / k - 0.5;
+	let x0 = i32(floor(fx));
+	let y0 = i32(floor(fy));
+	let tx = fx - f32(x0);
+	let ty = fy - f32(y0);
+	let xa = clamp(x0, 0, wr - 1);
+	let xb = clamp(x0 + 1, 0, wr - 1);
+	let ya = clamp(y0, 0, hr - 1);
+	let yb = clamp(y0 + 1, 0, hr - 1);
+	let base = u32(c) * u32(wr * hr);
+	let v =
+		(1.0 - tx) * (1.0 - ty) * src[base + u32(ya * wr + xa)] +
+		tx * (1.0 - ty) * src[base + u32(ya * wr + xb)] +
+		(1.0 - tx) * ty * src[base + u32(yb * wr + xa)] +
+		tx * ty * src[base + u32(yb * wr + xb)];
+	let wgt = u.p0[c];
+	if (u.misc.w == 1u) { dst[i] += wgt * v; } else { dst[i] = wgt * v; }
+}
+`;
+
 // --- 汎用の要素演算 ---------------------------------------------------------
 // dst = p0[c]*dst + p1[c]*src + p2[c]
 
@@ -427,7 +508,7 @@ const LOG10 = /* wgsl */ `
 fn main(@builtin(global_invocation_id) g: vec3<u32>) {
 	let i = gidx(g);
 	if (i >= 3u * npix()) { return; }
-	dst[i] = log(max(src[i], 0.0) + 1e-10) * INV_LN10;
+	dst[i] = log10(max(src[i], 0.0) + 1e-10);
 }
 `;
 
@@ -503,65 +584,28 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
 
 // --- 粒状 -------------------------------------------------------------------
 
-const LAYER_INTERP = /* wgsl */ `
+// 総濃度 → 層別濃度（一様 LUT）→ 粒子モデル をまとめて 1 パスで
+const GRAIN_LAYER = /* wgsl */ `
 @group(0) @binding(1) var<storage, read> density: array<f32>;
 @group(0) @binding(2) var<storage, read_write> dst: array<f32>;
-@group(0) @binding(3) var<storage, read> xs: array<f32>;
-@group(0) @binding(4) var<storage, read> ys: array<f32>;
-
+@group(0) @binding(3) var<storage, read> lut: array<f32>;
+${CURVE_LUT_FN}
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) g: vec3<u32>) {
 	let i = gidx(g);
 	let n = npix();
 	if (i >= 3u * n) { return; }
 	let c = i / n;
-	let len = u.misc.x;
-	let base = c * len;
-	var x = density[i];
-	if (u.misc.y == 1u) { x = -x; }
-	var v: f32;
-	if (x <= xs[base]) {
-		v = ys[base];
-	} else if (x >= xs[base + len - 1u]) {
-		v = ys[base + len - 1u];
-	} else {
-		var lo = 0u;
-		var hi = len - 1u;
-		loop {
-			if (hi - lo <= 1u) { break; }
-			let mid = (lo + hi) >> 1u;
-			if (xs[base + mid] <= x) { lo = mid; } else { hi = mid; }
-		}
-		let d = xs[base + lo + 1u] - xs[base + lo];
-		var t = 0.0;
-		if (d != 0.0) { t = (x - xs[base + lo]) / d; }
-		v = ys[base + lo] + t * (ys[base + lo + 1u] - ys[base + lo]);
-	}
-	dst[i] = v + u.p0[c];
-}
-`;
-
-const PARTICLE = /* wgsl */ `
-@group(0) @binding(1) var<storage, read> field: array<f32>;
-@group(0) @binding(2) var<storage, read_write> dst: array<f32>;
-
-@compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) g: vec3<u32>) {
-	let i = gidx(g);
-	let n = npix();
-	if (i >= 3u * n) { return; }
-	let c = i / n;
-	let densityMax = u.p0[c];
-	let nParticles = u.p1[c];
-	let uniformity = u.p2[c];
+	// 層濃度（density_min 込み。LUT に畳み込んである）
+	let field = curveAt(c, density[i]);
+	let densityMax = u.p1[c];
+	let nParticles = u.p2[c];
 	let odParticle = densityMax / nParticles;
-	var p = field[i] / densityMax;
-	p = clamp(p, 1e-6, 1.0 - 1e-6);
-	let saturation = 1.0 - p * uniformity * (1.0 - 1e-6);
-	var st = rngInit(i, u.misc.x);
+	let p = clamp(field / densityMax, 1e-6, 1.0 - 1e-6);
+	let saturation = 1.0 - p * u.p3[c] * (1.0 - 1e-6);
+	var st = rngInit(i, u.misc.y);
 	let seeds = rngPoisson(&st, nParticles / saturation);
-	let developed = rngBinomial(&st, seeds, p);
-	dst[i] = developed * odParticle * saturation;
+	dst[i] = rngBinomial(&st, seeds, p) * odParticle * saturation;
 }
 `;
 
@@ -592,16 +636,15 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
 	let n = npix();
 	if (i >= n) { return; }
 	let cmy = vec3<f32>(src[i], src[n + i], src[2u * n + i]);
-	let nWl = u.misc.y;
 	var raw = vec3<f32>(0.0);
-	for (var l = 0u; l < nWl; l++) {
+	for (var l = u.misc.z; l < u.misc.w; l++) {
 		let d = dot(cmy, vec3<f32>(chDen[l * 3u], chDen[l * 3u + 1u], chDen[l * 3u + 2u]));
-		let t = exp(-d * LN10);
+		let t = pow10neg(d);
 		raw += t * vec3<f32>(illumSens[l * 3u], illumSens[l * 3u + 1u], illumSens[l * 3u + 2u]);
 	}
 	let factor = u.p1.x;
 	for (var c = 0u; c < 3u; c++) {
-		let logRaw = log(max(raw[c] * factor, 0.0) + 1e-10) * INV_LN10;
+		let logRaw = log10(max(raw[c] * factor, 0.0) + 1e-10);
 		dst[c * n + i] = curveAt(c, logRaw);
 	}
 }
@@ -621,11 +664,10 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
 	let n = npix();
 	if (i >= n) { return; }
 	let cmy = vec3<f32>(src[i], src[n + i], src[2u * n + i]);
-	let nWl = u.misc.x;
 	var xyz = vec3<f32>(0.0);
-	for (var l = 0u; l < nWl; l++) {
+	for (var l = u.misc.z; l < u.misc.w; l++) {
 		let d = dot(cmy, vec3<f32>(chDen[l * 3u], chDen[l * 3u + 1u], chDen[l * 3u + 2u]));
-		let t = exp(-d * LN10);
+		let t = pow10neg(d);
 		xyz += t * vec3<f32>(eCmf[l * 3u], eCmf[l * 3u + 1u], eCmf[l * 3u + 2u]);
 	}
 	dst[i] = xyz.x;
@@ -765,14 +807,15 @@ export const SHADERS: Record<string, string> = {
 	rgbToRaw: COMMON + RGB_TO_RAW,
 	boost: COMMON + BOOST,
 	blur: COMMON + BLUR,
+	downsample: COMMON + DOWNSAMPLE,
+	upsample: COMMON + UPSAMPLE,
 	combine: COMMON + COMBINE,
 	mulInto: COMMON + MUL_INTO,
 	log10: COMMON + LOG10,
 	develop: COMMON + DEVELOP,
 	dirCorrection: COMMON + DIR_CORRECTION,
 	redevelop: COMMON + REDEVELOP,
-	layerInterp: COMMON + LAYER_INTERP,
-	particle: COMMON + PARTICLE,
+	grainLayer: COMMON + GRAIN_LAYER,
 	lognormalField: COMMON + LOGNORMAL_FIELD,
 	print: COMMON + PRINT,
 	scanXyz: COMMON + SCAN_XYZ,
@@ -791,14 +834,15 @@ export const LAYOUTS: Record<string, string> = {
 	rgbToRaw: "rwrr",
 	boost: "wr",
 	blur: "rwr",
+	downsample: "rw",
+	upsample: "rw",
 	combine: "rw",
 	mulInto: "rw",
 	log10: "rw",
 	develop: "rwr",
 	dirCorrection: "rw",
 	redevelop: "rwrr",
-	layerInterp: "rwrr",
-	particle: "rw",
+	grainLayer: "rwr",
 	lognormalField: "w",
 	print: "rwrrr",
 	scanXyz: "rwrr",
