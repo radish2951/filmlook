@@ -12,6 +12,7 @@ import {
 	xyToXYZ,
 	type Mat3,
 } from "./colorimetry";
+import { compressToGamut } from "./gamut";
 import { Rng, gaussianBlurChannel } from "./math";
 import type { CommonData, PlanarImage, Profile } from "./types";
 
@@ -129,27 +130,11 @@ export function scanImage(
 	const B = new Float32Array(w * h);
 	for (let i = 0; i < w * h; i++) {
 		const rgb = mat3ApplyVec(M, [X[i], Y[i], Z[i]]);
-		// 簡易ガマット圧縮: 無彩色軸へ射影して [0,1] に収める
-		const lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-		let [r, g, b] = rgb;
-		const mn = Math.min(r, g, b);
-		if (mn < 0 && lum > mn) {
-			const t = lum / (lum - mn);
-			r = lum + (r - lum) * t;
-			g = lum + (g - lum) * t;
-			b = lum + (b - lum) * t;
-		}
-		const mx = Math.max(r, g, b);
-		if (mx > 1 && mx > lum && lum < 1) {
-			const t = (1 - lum) / (mx - lum);
-			r = lum + (r - lum) * t;
-			g = lum + (g - lum) * t;
-			b = lum + (b - lum) * t;
-		}
-		R[i] = r;
-		G[i] = g;
-		B[i] = b;
+		R[i] = rgb[0];
+		G[i] = rgb[1];
+		B[i] = rgb[2];
 	}
+	compressToGamut(R, G, B, w * h);
 
 	// スキャナのアンシャープマスク
 	let outR = R;
