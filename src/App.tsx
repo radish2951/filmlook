@@ -40,6 +40,14 @@ const FORMATS = [
 	[8, "8mm"],
 ] as const;
 
+// 処理解像度の上限。GPU 実測で 1400px≈0.17s / 2800px≈1.0s、CPU は 1400px で 11s
+const MAX_LONG_EDGE = { gpu: 2800, cpu: 1400 };
+
+interface Caps {
+	gpu: boolean;
+	maxPixels: number; // GPU のバッファ上限から決まる画素数
+}
+
 interface WorkerResult {
 	id: number;
 	ok: boolean;
@@ -64,13 +72,27 @@ const App: React.FC = () => {
 	const [status, setStatus] = useState("画像を選択してください");
 	const [downloadUrl, setDownloadUrl] = useState("");
 
+	const onResult = useRef<((r: WorkerResult) => void) | null>(null);
+	const [caps] = useState(() => {
+		let resolve!: (c: Caps) => void;
+		return { promise: new Promise<Caps>((r) => (resolve = r)), resolve };
+	});
+
 	useEffect(() => {
 		const worker = new Worker(new URL("./film/worker.ts", import.meta.url), {
 			type: "module",
 		});
 		workerRef.current = worker;
+		worker.onmessage = (e: MessageEvent<WorkerResult | (Caps & { type: "ready" })>) => {
+			if ("type" in e.data && e.data.type === "ready") {
+				caps.resolve(e.data);
+				setStatus(`${e.data.gpu ? "GPU" : "CPU"} で現像します。画像を選択してください`);
+				return;
+			}
+			onResult.current?.(e.data as WorkerResult);
+		};
 		return () => worker.terminate();
-	}, []);
+	}, [caps]);
 
 	// 処理実行（多重実行を避け、最後のパラメータだけ処理）
 	const run = (img: ImageData, p: PipelineParams) => {
@@ -84,9 +106,8 @@ const App: React.FC = () => {
 		setStatus("現像中…");
 		const id = ++requestId.current;
 		const rgba = new Uint8ClampedArray(img.data);
-		worker.onmessage = (e: MessageEvent<WorkerResult>) => {
+		onResult.current = (r) => {
 			busy.current = false;
-			const r = e.data;
 			if (!r.ok) {
 				setStatus(`エラー: ${r.error}`);
 				return;
@@ -150,8 +171,12 @@ const App: React.FC = () => {
 		const file = e.target.files?.[0];
 		if (!file) return;
 		const img = await createImageBitmap(file);
-		const maxSize = 1400;
-		const scale = Math.min(1, maxSize / Math.max(img.width, img.height));
+		const { gpu, maxPixels } = await caps.promise;
+		const scale = Math.min(
+			1,
+			(gpu ? MAX_LONG_EDGE.gpu : MAX_LONG_EDGE.cpu) / Math.max(img.width, img.height),
+			gpu ? Math.sqrt(maxPixels / (img.width * img.height)) : 1,
+		);
 		const w = Math.round(img.width * scale);
 		const h = Math.round(img.height * scale);
 		const canvas = canvasRef.current;

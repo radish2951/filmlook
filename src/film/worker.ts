@@ -15,6 +15,7 @@ interface ProcessRequest {
 
 let gpu: GpuBackend | null = null;
 
+// 初期化が済んだら UI に能力を伝える（扱える解像度の上限がバックエンドで違う）
 const ready = (async () => {
 	await initSimulator();
 	try {
@@ -22,6 +23,7 @@ const ready = (async () => {
 	} catch {
 		gpu = null;
 	}
+	self.postMessage({ type: "ready", gpu: gpu !== null, maxPixels: gpu?.maxPixels ?? 0 });
 })();
 
 // GPU バックエンドは 1 フレームぶんの状態を使い回すので、要求は直列化する

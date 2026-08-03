@@ -12,6 +12,7 @@ pnpm build                                 # tsc + vite build
 pnpm exec tsx scripts/validate.ts ramp     # グレーランプ検証（γカスケード・単調性）
 pnpm exec tsx scripts/validate.ts image in.ppm out.ppm [stock]  # PPM 一括処理
 pnpm exec tsx scripts/gpu-check.ts         # GPU/CPU 一致・速度（要 pnpm dev）
+pnpm exec tsx scripts/gpu-check.ts bench   # 解像度ごとの所要時間
 ```
 
 ## 構成
@@ -46,6 +47,8 @@ pnpm exec tsx scripts/gpu-check.ts         # GPU/CPU 一致・速度（要 pnpm 
   乱数系列だけは別なので、粒状は平均と標準偏差で比較する
 - uniform とぼかしカーネルはリングバッファ。`writeBuffer` は submit 前にまとめて実行されるため、
   1 フレーム内で同じ領域を上書きしてはいけない
+- バッファ上限（`maxStorageBufferBindingSize`）を超えると WebGPU は例外を投げずに壊れた結果を返す。
+  `GpuBackend.maxPixels` で先に弾き、CPU にフォールバックさせる
 
 ## データのライセンス
 

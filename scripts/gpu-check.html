@@ -165,6 +165,25 @@
 				return { cpu: stat(cpu), gpu: stat(gpuRgba) };
 			}
 
+			// 解像度ごとの所要時間（上限を決めるための実測）
+			window.bench = async (sizes) => {
+				await initSimulator();
+				gpu ??= await GpuBackend.create();
+				const out = [];
+				for (const [w, h] of sizes) {
+					const img = makeImage(w, h);
+					try {
+						await gpu.process(img.slice(), w, h, defaultParams); // ウォームアップ
+						const t0 = performance.now();
+						await gpu.process(img.slice(), w, h, defaultParams);
+						out.push({ w, h, mp: +((w * h) / 1e6).toFixed(1), ms: Math.round(performance.now() - t0) });
+					} catch (e) {
+						out.push({ w, h, mp: +((w * h) / 1e6).toFixed(1), error: String(e) });
+					}
+				}
+				return out;
+			};
+
 			// 目視確認用に CPU / GPU の結果を並べて描く
 			window.renderCompare = async () => {
 				await initSimulator();

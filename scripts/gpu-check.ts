@@ -1,10 +1,13 @@
 // GPU バックエンドと CPU 実装の一致・速度をブラウザで検証する
-// 実行: pnpm dev を起動した状態で `pnpm exec tsx scripts/gpu-check.ts [origin]`
+// 実行: pnpm dev を起動した状態で `pnpm exec tsx scripts/gpu-check.ts [bench] [origin]`
+//       bench を付けると解像度ごとの所要時間だけを測る
 
 import { deflateSync } from "node:zlib";
 import { chromium } from "playwright-core";
 
-const origin = process.argv[2] ?? "http://localhost:5173";
+const args = process.argv.slice(2);
+const benchMode = args[0] === "bench";
+const origin = args[benchMode ? 1 : 0] ?? "http://localhost:5173";
 const url = `${origin}/scripts/gpu-check.html`;
 
 // アプリのスモークテスト用に PNG を組み立てる
@@ -57,6 +60,26 @@ page.on("console", (m) => console.log(`[browser] ${m.text()}`));
 page.on("pageerror", (e) => console.error(`[browser error] ${e.message}`));
 await page.goto(url, { waitUntil: "load" });
 
+if (benchMode) {
+	const sizes = [
+		[1400, 933],
+		[2000, 1333],
+		[2400, 1600],
+		[2800, 1867],
+		[3200, 2133],
+		[4000, 2667],
+		[5000, 3333],
+	];
+	const bench = await page.evaluate(
+		(s) => (window as unknown as { bench: (x: number[][]) => Promise<unknown> }).bench(s),
+		sizes,
+		{ timeout: 900_000 },
+	);
+	console.log(JSON.stringify(bench, null, 1));
+	await browser.close();
+	process.exit(0);
+}
+
 const out = await page.evaluate(
 	() => (window as unknown as { runCheck: () => Promise<unknown> }).runCheck(),
 	null,
@@ -79,14 +102,15 @@ await app.goto(origin, { waitUntil: "load" });
 await app.setInputFiles('input[type="file"]', {
 	name: "test.png",
 	mimeType: "image/png",
-	buffer: makePng(1400, 933),
+	buffer: makePng(4000, 2667),
 });
 await app.waitForFunction(() => document.body.innerText.includes("完了"), null, {
 	timeout: 120_000,
 });
-const status = await app.evaluate(
-	() => document.body.innerText.match(/完了 \(.*?\)/)?.[0] ?? "",
-);
-console.log(`アプリ（Worker 経由）: ${status}`);
+const status = await app.evaluate(() => {
+	const cv = document.querySelector("canvas") as HTMLCanvasElement;
+	return `${document.body.innerText.match(/完了 \(.*?\)/)?.[0] ?? ""} ${cv.width}x${cv.height}`;
+});
+console.log(`アプリ（Worker 経由、4000x2667 を投入）: ${status}`);
 await app.locator("canvas").screenshot({ path: "/tmp/gpu-app.png" });
 await browser.close();
