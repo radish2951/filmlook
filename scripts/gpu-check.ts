@@ -107,10 +107,25 @@ await app.setInputFiles('input[type="file"]', {
 await app.waitForFunction(() => document.body.innerText.includes("完了"), null, {
 	timeout: 120_000,
 });
-const status = await app.evaluate(() => {
-	const cv = document.querySelector("canvas") as HTMLCanvasElement;
-	return `${document.body.innerText.match(/完了 \(.*?\)/)?.[0] ?? ""} ${cv.width}x${cv.height}`;
-});
-console.log(`アプリ（Worker 経由、4000x2667 を投入）: ${status}`);
+// フォーマットごとに処理解像度が変わることを確認する
+const readStatus = () =>
+	app.evaluate(() => document.body.innerText.match(/完了 \(.*?\)/)?.[0] ?? "");
+console.log(`アプリ（Worker 経由、4000x2667 を投入）: 35mm → ${await readStatus()}`);
+
+const formatSelect = app.locator('label:has-text("フォーマット") select');
+for (const [value, label] of [
+	["8", "8mm"],
+	["16", "16mm"],
+	["60", "6x6"],
+]) {
+	await formatSelect.selectOption(value);
+	await app
+		.waitForFunction(() => document.body.innerText.includes("現像中"), null, { timeout: 10_000 })
+		.catch(() => {});
+	await app.waitForFunction(() => document.body.innerText.includes("完了"), null, {
+		timeout: 120_000,
+	});
+	console.log(`  ${label} → ${await readStatus()}`);
+}
 await app.locator("canvas").screenshot({ path: "/tmp/gpu-app.png" });
 await browser.close();
