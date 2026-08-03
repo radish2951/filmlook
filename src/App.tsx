@@ -47,6 +47,7 @@ interface WorkerResult {
 	h: number;
 	rgba: Uint8ClampedArray;
 	elapsedMs?: number;
+	backend?: string;
 	error?: string;
 }
 
@@ -103,7 +104,9 @@ const App: React.FC = () => {
 						0.95,
 					);
 				}
-				setStatus(`完了 (${((r.elapsedMs ?? 0) / 1000).toFixed(1)}s)`);
+				setStatus(
+					`完了 (${(r.backend ?? "cpu").toUpperCase()} ${(r.elapsedMs ?? 0).toFixed(0)}ms)`,
+				);
 			}
 			if (pendingParams.current) {
 				const next = pendingParams.current;

@@ -3,7 +3,7 @@
 // 特性曲線 + DIR カプラー → 粒状 → プリント露光/現像 → スキャン → sRGB 出力
 
 import { srgbDecode } from "./colorimetry";
-import { prepareCurves, developSimple } from "./curves";
+import { prepareCurves, developSimple, type PreparedCurves } from "./curves";
 import { applyDirCouplers } from "./couplers";
 import { applyGrain } from "./grain";
 import { applyHalation, boostHighlights } from "./halation";
@@ -80,7 +80,7 @@ export const PAPER_PROFILES: Record<string, Profile> = {
 	kodak_2393: kodak2393 as unknown as Profile,
 };
 
-const common = commonJson as unknown as CommonData;
+export const common = commonJson as unknown as CommonData;
 const neutralFilters = neutralFiltersJson as unknown as Record<
 	string,
 	Record<string, Record<string, [number, number, number]>>
@@ -100,9 +100,14 @@ export function initSimulatorFromBuffer(buf: ArrayBuffer): void {
 	spectraLut = parseSpectraLut(buf);
 }
 
+export function getSpectraLut(): SpectraLut {
+	if (!spectraLut) throw new Error("simulator not initialized");
+	return spectraLut;
+}
+
 const tcLutCache = new Map<string, Float32Array>();
 
-function getTcLut(stock: string, film: Profile): Float32Array {
+export function getTcLut(stock: string, film: Profile): Float32Array {
 	let lut = tcLutCache.get(stock);
 	if (!lut) {
 		if (!spectraLut) throw new Error("simulator not initialized");
@@ -157,7 +162,10 @@ const HALATION_PRESETS: Record<
 	"cine/no": { sigma: [50, 50, 50], strength: [0.3, 0.1, 0.015] },
 };
 
-function applyFilmSpecifics(params: PipelineParams, film: Profile): PipelineParams {
+export function applyFilmSpecifics(
+	params: PipelineParams,
+	film: Profile,
+): PipelineParams {
 	const positive = film.info.type === "positive";
 	const dirCouplers = {
 		...params.dirCouplers,
@@ -207,7 +215,7 @@ function applyFilmSpecifics(params: PipelineParams, film: Profile): PipelinePara
 	return { ...params, dirCouplers, halation };
 }
 
-function neutralCcValues(
+export function neutralCcValues(
 	paperStock: string,
 	filmStock: string,
 ): [number, number, number] {
@@ -215,6 +223,36 @@ function neutralCcValues(
 	const cc = byIllum?.["TH-KG3"]?.[filmStock];
 	if (cc) return [cc[0], cc[1], cc[2]];
 	return [0, 65, 55]; // Kodak CC の一般的な中性値
+}
+
+// プリント露光正規化の基準になるミッドグレーの CMY 濃度（DIR・粒状なし、EV 補正込み）
+export function midgrayCmyDensity(
+	params: PipelineParams,
+	film: Profile,
+	curves: PreparedCurves,
+): [number, number, number] {
+	const lut = getSpectraLut();
+	const refIlluminant =
+		common.illuminants[film.info.reference_illuminant] ?? common.illuminants.D55;
+	const midRaw = singleRgbToRaw(
+		[0.184, 0.184, 0.184],
+		getTcLut(params.filmStock, film),
+		lut.n,
+		refIlluminant,
+		common.cmfs,
+	);
+	const evComp = 2 ** params.exposureEv;
+	const midLog: PlanarImage = {
+		w: 1,
+		h: 1,
+		ch: [
+			Float32Array.of(Math.log10(midRaw[0] * evComp + 1e-10)),
+			Float32Array.of(Math.log10(midRaw[1] * evComp + 1e-10)),
+			Float32Array.of(Math.log10(midRaw[2] * evComp + 1e-10)),
+		],
+	};
+	const midDensity = developSimple(midLog, curves.raw);
+	return [midDensity.ch[0][0], midDensity.ch[1][0], midDensity.ch[2][0]];
 }
 
 export function processImage(
@@ -313,30 +351,7 @@ export function processImage(
 
 	if (!paper) throw new Error(`unknown paper stock: ${params.paperStock}`);
 
-	// ミッドグレーの CMY 濃度（プリント露光正規化の基準、EV 補正込み）
-	const midRaw = singleRgbToRaw(
-		[0.184, 0.184, 0.184],
-		tcLut,
-		spectraLut.n,
-		refIlluminant,
-		common.cmfs,
-	);
-	const evComp = 2 ** params.exposureEv;
-	const midLog: PlanarImage = {
-		w: 1,
-		h: 1,
-		ch: [
-			Float32Array.of(Math.log10(midRaw[0] * evComp + 1e-10)),
-			Float32Array.of(Math.log10(midRaw[1] * evComp + 1e-10)),
-			Float32Array.of(Math.log10(midRaw[2] * evComp + 1e-10)),
-		],
-	};
-	const midDensity = developSimple(midLog, curves.raw);
-	const midgrayCmy: [number, number, number] = [
-		midDensity.ch[0][0],
-		midDensity.ch[1][0],
-		midDensity.ch[2][0],
-	];
+	const midgrayCmy = midgrayCmyDensity(params, film, curves);
 
 	const cc = neutralCcValues(params.paperStock, params.filmStock);
 	const printIlluminant = enlargerIlluminant(

@@ -41,7 +41,7 @@ export function interp1(x: number, xs: ArrayLike<number>, ys: ArrayLike<number>)
 export class UniformInterp {
 	private x0: number;
 	private inv_dx: number;
-	private ys: Float64Array;
+	readonly ys: Float64Array;
 	constructor(xs: ArrayLike<number>, ys: ArrayLike<number>) {
 		this.x0 = xs[0];
 		this.inv_dx = (xs.length - 1) / (xs[xs.length - 1] - xs[0]);
