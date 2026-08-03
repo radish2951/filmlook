@@ -11,6 +11,7 @@ import {
 	xyToXYZ,
 } from "../colorimetry";
 import { curvesBeforeDirCouplers, dirCouplersMatrix } from "../couplers";
+import { interp1 } from "../math";
 import {
 	FILM_PROFILES,
 	PAPER_PROFILES,
@@ -35,6 +36,12 @@ const EXP_GAUSSIAN_FIT: [number, number][] = [
 
 type Vec3 = [number, number, number];
 
+// 縮小ぼかしの目標 σ（縮小後にこの程度になる k を選ぶ）。
+// 小さくするほど速いが、箱縮小・双一次拡大の誤差が σ に対して相対的に効いてくる
+const MIP_TARGET_SIGMA = 2.5;
+// 縮小しすぎると双一次拡大の折れ目が見えるので、格子の粗さに上限を置く
+const MIP_MAX_K = 8;
+
 const f32 = (a: ArrayLike<number>) => Float32Array.from(a as number[]);
 
 export class GpuBackend {
@@ -47,6 +54,8 @@ export class GpuBackend {
 	private readback!: GPUBuffer;
 	private scalars: GPUBuffer;
 	private partials!: GPUBuffer;
+	private small: [GPUBuffer, GPUBuffer] | null = null;
+	private smallCapacity = 0;
 	private tcLuts = new Map<string, GPUBuffer>();
 	private scratch = new Map<string, GPUBuffer>();
 	private w = 0;
@@ -74,6 +83,13 @@ export class GpuBackend {
 		this.w = w;
 		this.h = h;
 		this.n = w * h;
+		// 縮小ぼかし用（最小の縮小率 k=2 に合わせた大きさ）
+		const half = Math.ceil(w / 2) * Math.ceil(h / 2);
+		if (!this.small || this.smallCapacity < half) {
+			this.smallCapacity = half;
+			this.small = [this.ctx.storage(3 * half), this.ctx.storage(3 * half)];
+			this.ctx.clearBindGroups();
+		}
 		if (this.capacity >= this.n) return;
 		this.capacity = this.n;
 		this.pool = Array.from({ length: 5 }, () => this.ctx.storage(3 * this.n));
@@ -131,6 +147,17 @@ export class GpuBackend {
 		accumulate: boolean,
 		count = 3 * this.n,
 	): void {
+		// σ が大きいぶんは縮小してから掛ける（半径が線形に効くので効果が大きい）
+		if (count === 3 * this.n) {
+			const k = Math.min(
+				Math.floor(Math.min(...sigmas) / MIP_TARGET_SIGMA),
+				MIP_MAX_K,
+			);
+			if (k >= 2) {
+				this.blurMip(pass, src, dst, sigmas, weights, accumulate, k);
+				return;
+			}
+		}
 		// チャンネル別カーネルを共通半径にゼロ詰めする（寄与は変わらない）
 		const radii = sigmas.map((s) => (s <= 0.01 ? 0 : Math.max(1, Math.round(3 * s))));
 		const radius = Math.max(1, ...radii);
@@ -170,6 +197,71 @@ export class GpuBackend {
 				.misc(1, radius, accumulate ? 1 : 0, base)
 				.vec(0, weights[0], weights[1], weights[2]),
 			count,
+		);
+	}
+
+	// 1/k に縮小 → σ' で掛ける → 双一次で戻す。
+	// 箱縮小（分散 k²/12）と双一次拡大（分散 k²/6）ぶんを σ' から差し引いて合わせる。
+	private blurMip(
+		pass: GPUComputePassEncoder,
+		src: GPUBuffer,
+		dst: GPUBuffer,
+		sigmas: Vec3,
+		weights: Vec3,
+		accumulate: boolean,
+		k: number,
+	): void {
+		const { w, h, n } = this;
+		const [a, b] = this.small as [GPUBuffer, GPUBuffer];
+		const wr = Math.ceil(w / k);
+		const hr = Math.ceil(h / k);
+		const nr = wr * hr;
+		const u = this.u;
+		const ctx = this.ctx;
+
+		ctx.dispatch(pass, "downsample", [src, a], u.reset(wr, hr, nr).misc(k, w, h), 3 * nr);
+
+		const inner = sigmas.map((s) => Math.sqrt(Math.max(s * s - (k * k) / 4, 0)) / k) as Vec3;
+		const radii = inner.map((s) => Math.max(1, Math.round(3 * s)));
+		const radius = Math.max(...radii);
+		const taps = 2 * radius + 1;
+		const kern = new Float32Array(3 * taps);
+		for (let c = 0; c < 3; c++) {
+			const s = inner[c];
+			const r = radii[c];
+			let total = 0;
+			for (let i = -r; i <= r; i++) {
+				const v = Math.exp(-0.5 * (i / s) * (i / s));
+				kern[c * taps + i + radius] = v;
+				total += v;
+			}
+			for (let i = -r; i <= r; i++) kern[c * taps + i + radius] /= total;
+		}
+		const base = ctx.pushFloats(kern);
+		const kb = ctx.kernels;
+		ctx.dispatch(
+			pass,
+			"blur",
+			[a, b, kb],
+			u.reset(wr, hr, nr).misc(0, radius, 0, base).vec(0, 1, 1, 1),
+			3 * nr,
+		);
+		ctx.dispatch(
+			pass,
+			"blur",
+			[b, a, kb],
+			u.reset(wr, hr, nr).misc(1, radius, 0, base).vec(0, 1, 1, 1),
+			3 * nr,
+		);
+		ctx.dispatch(
+			pass,
+			"upsample",
+			[a, dst],
+			u
+				.reset(w, h, n)
+				.misc(k, wr, hr, accumulate ? 1 : 0)
+				.vec(0, weights[0], weights[1], weights[2]),
+			3 * n,
 		);
 	}
 
@@ -510,7 +602,7 @@ export class GpuBackend {
 				],
 				u
 					.reset(w, h, n)
-					.misc(CDF_LUT_N, common.wavelengths.length)
+					.misc(CDF_LUT_N, 0, ...liveRange(pc.illumSens))
 					.vec(0, -CDF_LUT_HALF, (CDF_LUT_N - 1) / (2 * CDF_LUT_HALF))
 					.vec(1, pc.factor),
 				n,
@@ -532,7 +624,7 @@ export class GpuBackend {
 				this.constBuf(`viewDye:${viewProfile.info.stock}`, f32(sc.chDen)),
 				this.constBuf(`eCmf:${viewProfile.info.stock}`, f32(sc.eCmf)),
 			],
-			u.reset(w, h, n).misc(common.wavelengths.length),
+			u.reset(w, h, n).misc(0, 0, ...liveRange(sc.eCmf)),
 			n,
 		);
 		this.free(viewed);
@@ -644,29 +736,16 @@ export class GpuBackend {
 			(c) => dMaxLayers[0][c] + dMaxLayers[1][c] + dMaxLayers[2][c],
 		);
 
-		// interp1 の x 軸（チャンネルの正規化特性曲線、positive は符号反転で昇順に）
-		const xs = new Float32Array(3 * nLe);
-		for (let c = 0; c < 3; c++) {
-			for (let j = 0; j < nLe; j++) {
-				const v = curves.normalizedTable[c][j];
-				xs[c * nLe + j] = positive ? -v : v;
-			}
-		}
-		const xsBuf = this.constBuf(`grainXs:${film.info.stock}`, xs);
 		const pixelArea = pixelSizeUm * pixelSizeUm;
+		// 総濃度 → 層別濃度の一様 LUT（CPU の interp1 を濃度軸で焼き直したもの）
+		const dHi = Math.max(...curves.dMax);
+		const lutInvDx = (GRAIN_LUT_N - 1) / dHi;
 		const field = this.take();
 		const grain = this.take();
 		const tmp = this.take();
 		const acc = this.take();
 
 		for (let l = 0; l < 3; l++) {
-			const ys = new Float32Array(3 * nLe);
-			for (let c = 0; c < 3; c++) {
-				for (let j = 0; j < nLe; j++) {
-					const v = layersData[j][l][c];
-					ys[c * nLe + j] = v === null || Number.isNaN(v) ? 0 : v;
-				}
-			}
 			const fraction = [0, 1, 2].map((c) => dMaxLayers[l][c] / dMaxTotal[c]);
 			const dMinLayer = fraction.map((f, c) => f * g.densityMin[c]);
 			const dMaxLayer = dMinLayer.map((d, c) => dMaxLayers[l][c] + d) as Vec3;
@@ -675,26 +754,33 @@ export class GpuBackend {
 					(pixelArea * f) / (g.particleAreaUm2 * g.particleScale[c] * g.particleScaleLayers[l]),
 			) as Vec3;
 
+			const lut = new Float32Array(3 * GRAIN_LUT_N);
+			const ys = new Float64Array(nLe);
+			for (let c = 0; c < 3; c++) {
+				const xs = curves.normalizedTable[c];
+				const signed = positive ? Float64Array.from(xs, (v) => -v) : xs;
+				for (let j = 0; j < nLe; j++) {
+					const v = layersData[j][l][c];
+					ys[j] = v === null || Number.isNaN(v) ? 0 : v;
+				}
+				for (let j = 0; j < GRAIN_LUT_N; j++) {
+					const d = j / lutInvDx;
+					lut[c * GRAIN_LUT_N + j] =
+						interp1(positive ? -d : d, signed, ys) + dMinLayer[c];
+				}
+			}
+
 			ctx.dispatch(
 				pass,
-				"layerInterp",
-				[density, field, xsBuf, this.constBuf(`grainYs${l}:${film.info.stock}`, ys)],
+				"grainLayer",
+				[density, grain, this.constBuf(`grainLut${l}:${film.info.stock}`, lut)],
 				u
 					.reset(w, h, n)
-					.misc(nLe, positive ? 1 : 0)
-					.vec3(0, dMinLayer),
-				3 * n,
-			);
-			ctx.dispatch(
-				pass,
-				"particle",
-				[field, grain],
-				u
-					.reset(w, h, n)
-					.misc(12345 + l * 977)
-					.vec3(0, dMaxLayer)
-					.vec3(1, nParticles)
-					.vec3(2, g.uniformity),
+					.misc(GRAIN_LUT_N, 12345 + l * 977)
+					.vec(0, 0, lutInvDx)
+					.vec3(1, dMaxLayer)
+					.vec3(2, nParticles)
+					.vec3(3, g.uniformity),
 				3 * n,
 			);
 			if (g.blurDyeCloudsUm > 0) {
@@ -759,6 +845,7 @@ export class GpuBackend {
 }
 
 const CDF_LUT_N = 1024;
+const GRAIN_LUT_N = 1024;
 const CDF_LUT_HALF = 6;
 
 function cdfModelLut(
@@ -773,6 +860,18 @@ function cdfModelLut(
 		}
 	}
 	return out;
+}
+
+// 分光積分で寄与が 0 の波長（測定範囲外）を両端から詰める。結果は変わらない
+function liveRange(weights: Float64Array): [number, number] {
+	const n = weights.length / 3;
+	const dead = (l: number) =>
+		weights[l * 3] === 0 && weights[l * 3 + 1] === 0 && weights[l * 3 + 2] === 0;
+	let lo = 0;
+	while (lo < n && dead(lo)) lo++;
+	let hi = n;
+	while (hi > lo && dead(hi - 1)) hi--;
+	return [lo, hi];
 }
 
 function flatten3(tables: ArrayLike<number>[]): Float32Array {
